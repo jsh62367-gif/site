@@ -1,0 +1,1732 @@
+local Players          = game:GetService("Players")
+local RunService       = game:GetService("RunService")
+local UserInputService = game:GetService("UserInputService")
+local CoreGui          = game:GetService("CoreGui")
+
+local LocalPlayer = Players.LocalPlayer
+local Mouse       = LocalPlayer:GetMouse()
+local Camera      = workspace.CurrentCamera
+
+if shared._PrimPrivRunning then
+    shared._PrimPrivRunning = false
+    task.wait(2)
+end
+shared._PrimPrivRunning = true
+
+if shared._PrimPrivCleanup then
+    for _, fn in ipairs(shared._PrimPrivCleanup) do pcall(fn) end
+end
+shared._PrimPrivCleanup = {}
+
+local function onCleanup(fn)
+    table.insert(shared._PrimPrivCleanup, fn)
+end
+
+local function isAlive()
+    return shared._PrimPrivRunning == true
+end
+
+local SA_Target     = nil
+local SA_TargetPart = nil
+
+local SA_FOVCircle = Drawing.new("Circle")
+SA_FOVCircle.Thickness   = 1
+SA_FOVCircle.NumSides    = 64
+SA_FOVCircle.Filled      = false
+SA_FOVCircle.Transparency = 0.6
+SA_FOVCircle.Color       = Color3.fromRGB(255, 255, 255)
+SA_FOVCircle.Visible     = false
+onCleanup(function() pcall(function() SA_FOVCircle:Remove() end) end)
+
+local AB_FOVCircle = Drawing.new("Circle")
+AB_FOVCircle.Thickness    = 1
+AB_FOVCircle.NumSides     = 64
+AB_FOVCircle.Filled       = false
+AB_FOVCircle.Transparency = 0.6
+AB_FOVCircle.Color        = Color3.fromRGB(255, 255, 255)
+AB_FOVCircle.Visible      = false
+onCleanup(function() pcall(function() AB_FOVCircle:Remove() end) end)
+
+local SA_AllHitParts = {
+    'Head', 'UpperTorso', 'LowerTorso', 'HumanoidRootPart',
+    'LeftUpperArm', 'RightUpperArm', 'LeftLowerArm', 'RightLowerArm',
+    'LeftHand', 'RightHand',
+    'LeftUpperLeg', 'RightUpperLeg', 'LeftLowerLeg', 'RightLowerLeg',
+    'LeftFoot', 'RightFoot',
+}
+
+local function SA_GetClosestBodyPart(character)
+    local mp  = UserInputService:GetMouseLocation()
+    local best, bd = nil, math.huge
+    for _, name in ipairs(SA_AllHitParts) do
+        local part = character:FindFirstChild(name)
+        if part and part:IsA("BasePart") then
+            local sp, on = Camera:WorldToViewportPoint(part.Position)
+            if on then
+                local d = (Vector2.new(sp.X, sp.Y) - mp).Magnitude
+                if d < bd then bd = d; best = part end
+            end
+        end
+    end
+    if not best then
+        local camPos = Camera.CFrame.Position
+        local fd = math.huge
+        for _, name in ipairs(SA_AllHitParts) do
+            local part = character:FindFirstChild(name)
+            if part and part:IsA("BasePart") then
+                local d = (part.Position - camPos).Magnitude
+                if d < fd then fd = d; best = part end
+            end
+        end
+    end
+    return best
+end
+
+local function SA_GetClosestPart(character)
+    local mp = UserInputService:GetMouseLocation()
+    local best, bd = nil, math.huge
+    for _, part in pairs(character:GetChildren()) do
+        if part:IsA("BasePart") then
+            local sp, on = Camera:WorldToViewportPoint(part.Position)
+            if on then
+                local d = (Vector2.new(sp.X, sp.Y) - mp).Magnitude
+                if d < bd then bd = d; best = part end
+            end
+        end
+    end
+    return best
+end
+
+local function SA_IsKnocked(char)
+    local hum = char:FindFirstChildOfClass("Humanoid")
+    if hum then
+        local s = hum:GetState()
+        if s == Enum.HumanoidStateType.Dead
+            or s == Enum.HumanoidStateType.Physics
+            or s == Enum.HumanoidStateType.Ragdoll then return true end
+        if hum.Health > 0 and hum.Health <= 2 then return true end
+    end
+    local be = char:FindFirstChild("BodyEffects")
+    if be then
+        local k = be:FindFirstChild("K.O")
+        if k and k.Value then return true end
+    end
+    return false
+end
+
+local function SA_GetClosestPlayer()
+    local SA  = shared.primidal['Silent Aim']
+    local fov = SA['FOV']
+    local fovEnabled = fov['Enabled']
+    local mp  = UserInputService:GetMouseLocation()
+    local limit = (fovEnabled and fov['Size'] and ((fov['Size']['X'] + fov['Size']['Y']) / 2)) or math.huge
+    local best, bd = nil, math.huge
+
+    for _, player in ipairs(Players:GetPlayers()) do
+        if player == LocalPlayer then continue end
+        local char = player.Character
+        if not char then continue end
+        local hrp = char:FindFirstChild("HumanoidRootPart")
+        if not hrp then continue end
+
+        local sp, on = Camera:WorldToViewportPoint(hrp.Position)
+        if sp.Z > 0 then
+            local d = (Vector2.new(sp.X, sp.Y) - mp).Magnitude
+            if (not fovEnabled or d <= limit) and d < bd then
+                bd = d; best = player
+            end
+        end
+    end
+    return best
+end
+
+local AB_Target       = nil
+local AB_TargetLocked = false
+
+local MOV_SpeedActive = false
+local MOV_JumpActive  = false
+
+local TB_State         = false
+local TB_Target        = nil
+local TB_TargetLocked  = false
+local TB_LastShot      = 0
+local TB_CanShoot      = true
+
+local AB_PosCache          = {}
+local AB_PosCacheSize      = 8
+local AB_PosSampleInterval = 0.03
+local AB_LastCacheUpdate   = 0
+
+local function AB_UpdatePosCache()
+    local now = os.clock()
+    if (now - AB_LastCacheUpdate) < AB_PosSampleInterval then return end
+    AB_LastCacheUpdate = now
+    for _, player in ipairs(Players:GetPlayers()) do
+        if player ~= LocalPlayer and player.Character then
+            local hrp = player.Character:FindFirstChild('HumanoidRootPart')
+            if hrp then
+                if not AB_PosCache[player] then AB_PosCache[player] = {} end
+                local cache = AB_PosCache[player]
+                local last  = cache[1]
+                if not last or (now - last.t) >= AB_PosSampleInterval then
+                    table.insert(cache, 1, { pos = hrp.Position, t = now })
+                    if #cache > AB_PosCacheSize then cache[#cache] = nil end
+                end
+            end
+        end
+    end
+    for player in pairs(AB_PosCache) do
+        if not player.Parent then AB_PosCache[player] = nil end
+    end
+end
+
+local function AB_GetDeltaVelocity(player)
+    local cache = AB_PosCache[player]
+    if not cache or #cache < 2 then return Vector3.zero end
+    local newest  = cache[1]
+    local oldest  = cache[math.min(#cache, 4)]
+    local dt      = newest.t - oldest.t
+    if dt <= 0.001 then return Vector3.zero end
+    return (newest.pos - oldest.pos) / dt
+end
+
+local function AB_GetClosestPlayer()
+    local AB  = shared.primidal['Aimbot']
+    local fov = AB['FOV']
+    local mp  = UserInputService:GetMouseLocation()
+    local limit = (fov['Enabled'] and fov['Size'] and ((fov['Size']['X'] + fov['Size']['Y']) / 2)) or math.huge
+    local best, bd = nil, math.huge
+    for _, player in ipairs(Players:GetPlayers()) do
+        if player == LocalPlayer then continue end
+        local char = player.Character
+        if not char then continue end
+        if SA_IsKnocked(char) then continue end
+        local hum = char:FindFirstChildOfClass('Humanoid')
+        if not hum or hum.Health <= 0 then continue end
+        local hrp = char:FindFirstChild('HumanoidRootPart')
+        if not hrp then continue end
+        local dist3d = (hrp.Position - Camera.CFrame.Position).Magnitude
+        if dist3d > (AB['Max Range'] or math.huge) then continue end
+        local sp, on = Camera:WorldToViewportPoint(hrp.Position)
+        if on and sp.Z > 0 then
+            local d = (Vector2.new(sp.X, sp.Y) - mp).Magnitude
+            if d <= limit and d < bd then bd = d; best = player end
+        end
+    end
+    return best
+end
+
+local function AB_GetAimPart(char)
+    local AB = shared.primidal['Aimbot']
+    local hp = AB['Hit Part']
+    if hp == 'Closest Part' then return SA_GetClosestBodyPart(char) end
+    return char:FindFirstChild(hp) or char:FindFirstChild('HumanoidRootPart')
+end
+local RawMeta     = getrawmetatable(game)
+local oldIndex    = RawMeta.__index
+local oldNamecall = RawMeta.__namecall
+setreadonly(RawMeta, false)
+
+RawMeta.__index = newcclosure(function(self, key)
+    if not checkcaller() then
+        local SA = shared.primidal['Silent Aim']
+        if SA['Enabled'] and SA_TargetPart then
+            if self == Mouse and (key == 'Hit' or key == 'Target') then
+                local pred = SA['Prediction']
+                local vel  = SA_TargetPart.Velocity
+                local pos  = SA_TargetPart.Position
+                if pred['Enabled'] then
+                    local v = pred['Values']
+                    pos = pos + Vector3.new(vel.X * v['X'], vel.Y * v['Y'], vel.Z * v['Z'])
+                end
+                if key == 'Hit'    then return CFrame.new(pos) end
+                if key == 'Target' then return SA_TargetPart end
+            end
+        end
+    end
+    return oldIndex(self, key)
+end)
+
+RawMeta.__namecall = newcclosure(function(self, ...)
+    local method = getnamecallmethod()
+    local args   = {...}
+    if not checkcaller() then
+        local SA = shared.primidal['Silent Aim']
+        if SA['Enabled'] and SA_TargetPart then
+            local pred = SA['Prediction']
+            local vel  = SA_TargetPart.Velocity
+            local pos  = SA_TargetPart.Position
+            if pred['Enabled'] then
+                local v = pred['Values']
+                pos = pos + Vector3.new(vel.X * v['X'], vel.Y * v['Y'], vel.Z * v['Z'])
+            end
+            if method == "FindPartOnRayWithIgnoreList"
+                or method == "FindPartOnRayWithWhitelist"
+                or method == "FindPartOnRay" then
+                args[1] = Ray.new(Camera.CFrame.Position, (pos - Camera.CFrame.Position).Unit * 1000)
+                return oldNamecall(self, unpack(args))
+            elseif method == "Raycast" then
+                args[2] = (pos - args[1]).Unit * 1000
+                return oldNamecall(self, unpack(args))
+            end
+        end
+    end
+    return oldNamecall(self, ...)
+end)
+
+setreadonly(RawMeta, true)
+
+onCleanup(function()
+    pcall(function()
+        setreadonly(RawMeta, false)
+        RawMeta.__index    = oldIndex
+        RawMeta.__namecall = oldNamecall
+        setreadonly(RawMeta, true)
+    end)
+end)
+
+local UI = Instance.new("ScreenGui")
+UI.Name = "PrimPrivUI"
+UI.IgnoreGuiInset = true
+UI.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
+UI.ResetOnSpawn = false
+pcall(function() UI.Parent = CoreGui end)
+if not UI.Parent then UI.Parent = LocalPlayer:WaitForChild("PlayerGui") end
+onCleanup(function() pcall(function() UI:Destroy() end) end)
+
+local function CreateLabel()
+    local label = Instance.new("TextLabel")
+    label.AnchorPoint            = Vector2.new(0.5, 0.5)
+    label.BorderSizePixel        = 0
+    label.BackgroundTransparency = 1
+    label.RichText               = true
+    label.Font                   = Enum.Font.SourceSansBold
+    label.TextSize               = 13
+    label.TextColor3             = Color3.new(1, 1, 1)
+    label.Visible                = false
+    label.Text                   = ""
+    label.Size                   = UDim2.new(0, 300, 0, 20)
+    label.Parent                 = UI
+
+    local stroke = Instance.new("UIStroke")
+    stroke.Thickness = 1
+    stroke.Color     = Color3.new(0, 0, 0)
+    stroke.Enabled   = true
+    stroke.Parent    = label
+
+    local obj = { label = label, _x = 0, _y = 0, _center = true }
+
+    local function updatePos()
+        local bounds  = label.TextBounds
+        local offsetX = obj._center and 0 or (bounds.X / 2)
+        label.Position = UDim2.fromOffset(obj._x + offsetX, obj._y + bounds.Y / 2)
+    end
+
+    function obj:SetText(t)    label.Text       = t end
+    function obj:SetSize(s)    label.TextSize   = s end
+    function obj:SetColor(c)   label.TextColor3 = c end
+    function obj:SetVisible(v) label.Visible    = v end
+    function obj:SetPos(x, y, center)
+        self._x = x; self._y = y
+        self._center = center ~= false
+        updatePos()
+    end
+    function obj:Destroy() label:Destroy() end
+
+    label:GetPropertyChangedSignal("TextBounds"):Connect(updatePos)
+    return obj
+end
+
+local PanelTitle = CreateLabel()
+PanelTitle:SetSize(18)
+
+local MAX_ROWS = 10
+local PanelRows = {}
+for i = 1, MAX_ROWS do
+    local r = CreateLabel()
+    r:SetSize(14)
+    PanelRows[i] = r
+end
+
+local ESPLabels = {}
+Players.PlayerRemoving:Connect(function(p)
+    if ESPLabels[p] then ESPLabels[p]:Destroy(); ESPLabels[p] = nil end
+end)
+
+local function rgb(c)
+    return string.format("rgb(%d,%d,%d)", math.floor(c.R*255), math.floor(c.G*255), math.floor(c.B*255))
+end
+
+local inputConn = UserInputService.InputBegan:Connect(function(input, processed)
+    if processed then return end
+    local binds = shared.primidal['Keybinds']
+
+    local multibinds    = shared.primidal['Multibinds']
+    local handledByMulti = {}
+
+    for _, group in ipairs(multibinds) do
+        if not group['Enabled'] then continue end
+        local key = group['Key']
+        if not key then continue end
+        local matched = false
+        pcall(function()
+            matched = input.KeyCode == Enum.KeyCode[key:upper()]
+        end)
+        if not matched then continue end
+
+        local allOn = true
+        for _, feat in ipairs(group['Features']) do
+            if feat == 'Silent Aim' then
+                if not shared.primidal['Silent Aim']['Enabled'] then allOn = false end
+            elseif feat == 'Triggerbot' then
+                if not TB_State then allOn = false end
+            elseif feat == 'Aimbot' then
+                if not (shared.primidal['Aimbot']['Enabled'] and AB_TargetLocked) then allOn = false end
+            elseif feat == 'ESP' then
+                if not shared.primidal['Name ESP']['Enabled'] then allOn = false end
+            end
+        end
+
+        local turnOn = not allOn
+
+        for _, feat in ipairs(group['Features']) do
+            handledByMulti[feat] = true
+            if feat == 'Silent Aim' then
+                local SA = shared.primidal['Silent Aim']
+                SA['Enabled'] = turnOn
+                if SA['Mode'] == 'Target' then
+                    if turnOn then SA_Target = SA_GetClosestPlayer()
+                    else SA_Target = nil; SA_TargetPart = nil end
+                end
+            elseif feat == 'Triggerbot' then
+                TB_State = turnOn
+                if not turnOn then TB_Target = nil end
+            elseif feat == 'Aimbot' then
+                local AB = shared.primidal['Aimbot']
+                if turnOn then
+                    AB_TargetLocked = true
+                    AB_Target = AB_GetClosestPlayer()
+                else
+                    AB_TargetLocked = false
+                    AB_Target = nil
+                end
+            elseif feat == 'ESP' then
+                shared.primidal['Name ESP']['Enabled'] = turnOn
+            end
+        end
+    end
+
+    local espKey = binds['ESP Toggle']
+    if espKey and not handledByMulti['ESP'] then
+        pcall(function()
+            if input.KeyCode == Enum.KeyCode[espKey:upper()] then
+                shared.primidal['Name ESP']['Enabled'] = not shared.primidal['Name ESP']['Enabled']
+            end
+        end)
+    end
+
+    local saKey = binds['Silent Aim Toggle']
+    if saKey and not handledByMulti['Silent Aim'] then
+        pcall(function()
+            if input.KeyCode == Enum.KeyCode[saKey:upper()] then
+                local SA = shared.primidal['Silent Aim']
+                SA['Enabled'] = not SA['Enabled']
+                if SA['Mode'] == 'Target' then
+                    if SA['Enabled'] then
+                        SA_Target = SA_GetClosestPlayer()
+                    else
+                        SA_Target = nil
+                        SA_TargetPart = nil
+                    end
+                end
+            end
+        end)
+    end
+
+    local abKey = binds['Aimbot Toggle']
+    if abKey and not handledByMulti['Aimbot'] then
+        pcall(function()
+            if input.KeyCode == Enum.KeyCode[abKey:upper()] then
+                local AB = shared.primidal['Aimbot']
+                if not AB['Enabled'] then return end
+                if AB['Mode'] == 'Hold' then
+                    AB_TargetLocked = true
+                    AB_Target = AB_GetClosestPlayer()
+                else
+                    AB_TargetLocked = not AB_TargetLocked
+                    if AB_TargetLocked then
+                        AB_Target = AB_GetClosestPlayer()
+                    else
+                        AB_Target = nil
+                    end
+                end
+            end
+        end)
+    end
+
+    local wsKey = binds['Walk Speed Toggle']
+    if wsKey then
+        pcall(function()
+            if input.KeyCode == Enum.KeyCode[wsKey:upper()] then
+                if shared.primidal['Character']['Movement']['Walk Speed']['Enabled'] then
+                    MOV_SpeedActive = not MOV_SpeedActive
+                    if not MOV_SpeedActive then
+                        local hum = LocalPlayer.Character and LocalPlayer.Character:FindFirstChildOfClass('Humanoid')
+                        if hum then hum.WalkSpeed = 16 end
+                    end
+                end
+            end
+        end)
+    end
+
+    local jpKey = binds['Jump Power Toggle']
+    if jpKey then
+        pcall(function()
+            if input.KeyCode == Enum.KeyCode[jpKey:upper()] then
+                if shared.primidal['Character']['Movement']['Jump Power']['Enabled'] then
+                    MOV_JumpActive = not MOV_JumpActive
+                end
+            end
+        end)
+    end
+
+    local tbKey = binds['Triggerbot Toggle']
+    local TB    = shared.primidal['Triggerbot']
+    if TB['Enabled'] and not handledByMulti['Triggerbot'] then
+        local act = TB['Activation']
+        if act['Mode'] == 'Keybind' and tbKey then
+            pcall(function()
+                if input.KeyCode == Enum.KeyCode[tbKey:upper()] then
+                    if act['Type'] == 'Toggle' then
+                        TB_State = not TB_State
+                    elseif act['Type'] == 'Hold' then
+                        TB_State = true
+                    end
+                end
+            end)
+        elseif act['Mode'] == 'Mouse' then
+            if input.UserInputType == Enum.UserInputType.MouseButton1 then
+                if act['Type'] == 'Toggle' then
+                    TB_State = not TB_State
+                elseif act['Type'] == 'Hold' then
+                    TB_State = true
+                end
+            end
+        end
+        if TB['Selection'] == 'Target' and tbKey then
+            pcall(function()
+                if input.KeyCode == Enum.KeyCode[tbKey:upper()] then
+                    TB_TargetLocked = not TB_TargetLocked
+                    if TB_TargetLocked then
+                        TB_Target = SA_GetClosestPlayer()
+                    else
+                        TB_Target = nil
+                    end
+                end
+            end)
+        end
+    end
+
+    if input.KeyCode == Enum.KeyCode.LeftControl then
+        TB_CanShoot = false
+    end
+    if sortKey then
+        pcall(function()
+            if input.KeyCode == Enum.KeyCode[sortKey:upper()] then
+                local UTL = shared.primidal['Character']['Utilities']['Inventory Sorter']
+                if not UTL['Enabled'] then return end
+                task.spawn(function()
+                    local char     = LocalPlayer.Character
+                    local backpack = LocalPlayer:FindFirstChildOfClass('Backpack')
+                    if not char or not backpack then return end
+                    local order     = UTL['Order']
+                    local orderSize = #order
+                    local orderV    = 10 - orderSize
+
+                    local temp = Instance.new('Folder')
+                    temp.Name   = 'SorterTemp'
+                    temp.Parent = workspace
+                    for _, v in ipairs(backpack:GetChildren()) do
+                        if v:IsA('Tool') then v.Parent = temp end
+                    end
+
+                    for _, name in ipairs(order) do
+                        local gun = temp:FindFirstChild(name)
+                        if gun then
+                            gun.Parent = backpack
+                            task.wait(0.05)
+                        else
+                            orderV = orderV + 1
+                        end
+                    end
+
+                    for _, v in ipairs(temp:GetChildren()) do
+                        if v:FindFirstChild('Drink') or v:FindFirstChild('Eat') then
+                            v.Parent = backpack
+                            orderV   = orderV - 1
+                        end
+                    end
+
+                    if orderV > 0 then
+                        for _ = 1, orderV do
+                            local ph = Instance.new('Tool')
+                            ph.Name            = ''
+                            ph.ToolTip         = 'PlaceHolder'
+                            ph.GripPos         = Vector3.new(0, 1, 0)
+                            ph.RequiresHandle  = false
+                            ph.Parent          = backpack
+                        end
+                    end
+
+                    for _, v in ipairs(temp:GetChildren()) do
+                        if v:IsA('Tool') then v.Parent = backpack end
+                    end
+
+                    for _, v in ipairs(backpack:GetChildren()) do
+                        if v.Name == '' then v:Destroy() end
+                    end
+
+                    temp:Destroy()
+                end)
+            end
+        end)
+    end
+
+    local armorKey = binds['Purchase Armor']
+    if armorKey then
+        pcall(function()
+            if input.KeyCode == Enum.KeyCode[armorKey:upper()] then
+                local UTL = shared.primidal['Character']['Utilities']['Purchase Armor']
+                if not UTL['Enabled'] then return end
+                local char = LocalPlayer.Character
+                local hrp  = char and char:FindFirstChild('HumanoidRootPart')
+                if not hrp then return end
+                local ignored = workspace:FindFirstChild('Ignored')
+                local shop    = ignored and ignored:FindFirstChild('Shop')
+                if not shop then return end
+                local armorShop  = nil
+                local lowestPrice = math.huge
+                for _, part in ipairs(shop:GetChildren()) do
+                    local name = string.lower(part.Name)
+                    if string.find(name, 'armor') then
+                        local priceStr = string.match(name, '%$(%d+)')
+                        local price    = priceStr and tonumber(priceStr) or math.huge
+                        if price < lowestPrice then
+                            local head     = part:FindFirstChild('Head')
+                            local detector = part:FindFirstChildOfClass('ClickDetector')
+                            if head and detector then
+                                armorShop   = { head = head, detector = detector }
+                                lowestPrice = price
+                            end
+                        end
+                    end
+                end
+                if not armorShop then return end
+                task.spawn(function()
+                    local shopPos = armorShop.head.Position - Vector3.new(0, 8.8, 0)
+                    local detector = armorShop.detector
+                    for _ = 1, 60 do
+                        if not hrp or not hrp.Parent then break end
+                        pcall(fireclickdetector, detector)
+                        local oldCF = hrp.CFrame
+                        hrp.CFrame = CFrame.new(shopPos)
+                        RunService.RenderStepped:Wait()
+                        hrp.CFrame = oldCF
+                        RunService.Heartbeat:Wait()
+                    end
+                end)
+            end
+        end)
+    end
+end)
+onCleanup(function() pcall(function() inputConn:Disconnect() end) end)
+
+local inputEndConn = UserInputService.InputEnded:Connect(function(input)
+    local AB = shared.primidal['Aimbot']
+    if AB['Enabled'] and AB['Mode'] == 'Hold' then
+        local abKey = shared.primidal['Keybinds']['Aimbot Toggle']
+        if abKey then
+            pcall(function()
+                if input.KeyCode == Enum.KeyCode[abKey:upper()] then
+                    AB_TargetLocked = false
+                    AB_Target = nil
+                end
+            end)
+        end
+    end
+
+    local TB = shared.primidal['Triggerbot']
+    if TB['Enabled'] then
+        local act = TB['Activation']
+        if act['Type'] == 'Hold' then
+            if act['Mode'] == 'Mouse' and input.UserInputType == Enum.UserInputType.MouseButton1 then
+                TB_State = false
+            elseif act['Mode'] == 'Keybind' then
+                local tbKey = shared.primidal['Keybinds']['Triggerbot Toggle']
+                if tbKey then
+                    pcall(function()
+                        if input.KeyCode == Enum.KeyCode[tbKey:upper()] then
+                            TB_State = false
+                        end
+                    end)
+                end
+            end
+        end
+    end
+
+    if input.KeyCode == Enum.KeyCode.LeftControl then
+        TB_CanShoot = true
+    end
+end)
+onCleanup(function() pcall(function() inputEndConn:Disconnect() end) end)
+
+local conn = RunService.PreRender:Connect(function()
+    if not isAlive() then return end
+
+    local Cfg    = shared.primidal
+    local Panel  = Cfg['Hotkeys']
+    local ESP    = Cfg['Name ESP']
+    local SA     = Cfg['Silent Aim']
+
+    if SA['Enabled'] then
+        if SA['Mode'] == 'Automatic' then
+            SA_Target = SA_GetClosestPlayer()
+        end
+        if SA_Target and SA_Target.Character then
+            local char = SA_Target.Character
+            if SA_IsKnocked(char) then
+                if SA['Mode'] == 'Target' then SA['Enabled'] = false end
+                SA_Target = nil; SA_TargetPart = nil
+            else
+                SA_TargetPart = (SA['Hit Part'] == 'Closest Part')
+                    and SA_GetClosestBodyPart(char)
+                    or  char:FindFirstChild(SA['Hit Part'])
+            end
+        else
+            SA_Target = nil; SA_TargetPart = nil
+        end
+    else
+        SA_Target = nil; SA_TargetPart = nil
+    end
+
+    local fov = SA['FOV']
+    if fov['Enabled'] then
+        local avgRadius = (fov['Size']['X'] + fov['Size']['Y']) / 2
+        SA_FOVCircle.Position = UserInputService:GetMouseLocation()
+        SA_FOVCircle.Radius   = avgRadius
+        SA_FOVCircle.Visible  = fov['Visible']
+    else
+        SA_FOVCircle.Visible = false
+    end
+
+    AB_UpdatePosCache()
+
+    local AB = Cfg['Aimbot']
+    if AB['Enabled'] and AB_TargetLocked and AB_Target then
+        local char = AB_Target.Character
+        local hum  = char and char:FindFirstChildOfClass('Humanoid')
+        if not char or not hum or hum.Health <= 0 or SA_IsKnocked(char) then
+            AB_TargetLocked = false
+            AB_Target = nil
+        else
+            local part = AB_GetAimPart(char)
+            if part then
+                local targetPos = part.Position
+
+                local pred = AB['Prediction']
+                if pred['Enabled'] then
+                    local vel = AB_GetDeltaVelocity(AB_Target)
+                    local pv  = pred['Value'] or 0.13
+                    targetPos = targetPos + vel * Vector3.new(pv, pv, pv)
+                end
+
+                local camPos     = Camera.CFrame.Position
+                local desiredCF  = CFrame.new(camPos, targetPos)
+                local smoothCfg  = AB['Smoothness']
+
+                if smoothCfg['Enabled'] then
+                    local alpha     = smoothCfg['Value'] or 0.1
+                    local lerpedPos = camPos:Lerp(desiredCF.Position, alpha)
+                    local lerpedRot = Camera.CFrame:Lerp(desiredCF, alpha)
+                    Camera.CFrame = CFrame.new(lerpedPos) * (lerpedRot - lerpedRot.Position)
+                else
+                    Camera.CFrame = desiredCF
+                end
+            end
+        end
+    end
+
+    local abFov = AB['FOV']
+    if abFov['Enabled'] then
+        local avgRadius = (abFov['Size']['X'] + abFov['Size']['Y']) / 2
+        AB_FOVCircle.Position = UserInputService:GetMouseLocation()
+        AB_FOVCircle.Radius   = avgRadius
+        AB_FOVCircle.Visible  = abFov['Visible']
+    else
+        AB_FOVCircle.Visible = false
+    end
+
+    if ESP['Enabled'] then
+        for _, player in ipairs(Players:GetPlayers()) do
+            if player == LocalPlayer then continue end
+            local char = player.Character
+            local hrp  = char and char:FindFirstChild("HumanoidRootPart")
+            if not char or not hrp then
+                if ESPLabels[player] then ESPLabels[player]:SetVisible(false) end
+                continue
+            end
+            local sp, on = Camera:WorldToViewportPoint(hrp.Position + Vector3.new(0, -2.5, 0))
+            if not on then
+                if ESPLabels[player] then ESPLabels[player]:SetVisible(false) end
+                continue
+            end
+            if not ESPLabels[player] then ESPLabels[player] = CreateLabel() end
+            local lbl = ESPLabels[player]
+            lbl:SetText(player.DisplayName)
+            lbl:SetSize(ESP['Text Size'])
+            local isLocked = (SA['Enabled'] and SA_Target == player)
+                          or (AB['Enabled'] and AB_TargetLocked and AB_Target == player)
+                          or (shared.primidal['Triggerbot']['Enabled'] and TB_State and TB_Target == player)
+            lbl:SetColor(isLocked and ESP['Locked Color'] or ESP['Color'])
+            lbl:SetPos(math.floor(sp.X + 0.5), math.floor(sp.Y + 0.5), true)
+            lbl:SetVisible(true)
+        end
+    else
+        for _, lbl in pairs(ESPLabels) do lbl:SetVisible(false) end
+    end
+
+    if Panel['Enabled'] then
+        local vp  = Camera.ViewportSize
+        local bx  = math.floor(vp.X / 2 + 0.5)
+        local by  = math.floor(vp.Y * 0.88 + 0.5) + (Panel['Y Offset'] or 0)
+        local bc  = rgb(Panel['Brand Color'])
+        local fc  = rgb(Panel['Feature Color'])
+        local dim = "rgb(0,100,160)"
+
+        PanelTitle:SetText(string.format(
+            '<font color="%s">primidal</font><font color="%s">.wtf</font>',
+            bc, dim
+        ))
+        PanelTitle:SetPos(bx, by, true)
+        PanelTitle:SetVisible(true)
+
+        local offsetY = by + 20
+        local idx     = 0
+
+        local function Row(text)
+            idx = idx + 1
+            local r = PanelRows[idx]
+            if not r then return end
+            r:SetText(text)
+            r:SetColor(Color3.new(1, 1, 1))
+            r:SetPos(bx, offsetY, true)
+            r:SetVisible(true)
+            offsetY = offsetY + 18
+        end
+
+        if SA['Enabled'] then
+            local label = SA_Target and SA_Target.Name or "scanning"
+            Row(string.format('<font color="%s">silent</font> <font color="%s">- %s</font>', fc, rgb(Panel['Target Color']), label))
+        end
+
+        if AB['Enabled'] and AB_TargetLocked then
+            local label = AB_Target and AB_Target.Name or "scanning"
+            Row(string.format('<font color="%s">aimbot</font> <font color="%s">- %s</font>', fc, rgb(Panel['Target Color']), label))
+        end
+
+        local TB = Cfg['Triggerbot']
+        if TB['Enabled'] and TB_State then
+            local tbTarget = TB['Selection'] == 'Automatic' and SA_GetClosestPlayer() or TB_Target
+            local label = tbTarget and tbTarget.Name or "scanning"
+            Row(string.format('<font color="%s">triggerbot</font> <font color="%s">- %s</font>', fc, rgb(Panel['Target Color']), label))
+        end
+
+        if ESP['Enabled'] then
+            Row(string.format('<font color="%s">esp</font>', fc))
+        end
+
+        local MOV = Cfg['Character']['Movement']
+        if MOV['Walk Speed']['Enabled'] and MOV_SpeedActive then
+            local mult = MOV['Walk Speed']['Normal']['Multiplier'] or 1
+            Row(string.format('<font color="%s">speed</font> <font color="%s">- %d</font>', fc, rgb(Panel['Target Color']), math.floor(mult * 100)))
+        end
+
+        if MOV['Jump Power']['Enabled'] and MOV_JumpActive then
+            local mult = MOV['Jump Power']['Normal']['Multiplier'] or 1
+            Row(string.format('<font color="%s">jump</font> <font color="%s">- %d</font>', fc, rgb(Panel['Target Color']), math.floor(mult * 100)))
+        end
+
+        for i = idx + 1, MAX_ROWS do PanelRows[i]:SetVisible(false) end
+    else
+        PanelTitle:SetVisible(false)
+        for _, r in ipairs(PanelRows) do r:SetVisible(false) end
+    end
+end)
+
+onCleanup(function() pcall(function() conn:Disconnect() end) end)
+
+do
+    local COOLDOWN_KEYS = {
+        "FireRate","Firerate","fireRate","firerate",
+        "Cooldown","cooldown","CoolDown",
+        "FireDelay","fireDelay","FireCooldown",
+        "ShootCooldown","shootCooldown",
+        "ShootingCooldown","shootingCooldown",
+        "Delay","delay",
+        "TimeBetweenShots","timeBetweenShots",
+        "ShotCooldown","shotCooldown",
+        "MinSpread",
+    }
+    local COOLDOWN_SET = {}
+    for _, k in ipairs(COOLDOWN_KEYS) do COOLDOWN_SET[k] = true end
+
+    local gcCache      = setmetatable({}, { __mode = "k" })
+    local lastGcScan   = 0
+    local GC_INTERVAL  = 15
+    local delayFrame   = 0
+    local lastDCTool   = nil
+    local patchPending = false
+
+    local function getDelay(tool)
+        local DC = shared.primidal['Delay Changer']
+        local weps = DC['Weapons']
+        if tool and weps and weps[tool.Name] ~= nil then
+            return weps[tool.Name]
+        end
+        return DC['Amount'] or 0
+    end
+
+    local function patchConnections(tool, delayValue)
+        if not getconnections then return end
+        pcall(function()
+            for _, conn in ipairs(getconnections(tool.Activated)) do
+                local func = conn.Function
+                if not func then continue end
+                local info = debug.getinfo and debug.getinfo(func)
+                if not info then continue end
+                for i = 1, (info.nups or 0) do
+                    local ok, val = pcall(debug.getupvalue, func, i)
+                    if not ok or val == nil then continue end
+                    if type(val) == "table" then
+                        for key, v in pairs(val) do
+                            if COOLDOWN_SET[key] and type(v) == "number" and v > delayValue then
+                                pcall(rawset, val, key, delayValue)
+                            end
+                        end
+                    elseif type(val) == "number" and val > 0 and val < 10 then
+                        pcall(debug.setupvalue, func, i, delayValue)
+                    end
+                end
+            end
+        end)
+    end
+
+    local function patchValueBases(tool, delayValue)
+        for _, child in ipairs(tool:GetDescendants()) do
+            if child:IsA("NumberValue") or child:IsA("IntValue") then
+                if COOLDOWN_SET[child.Name] then
+                    child.Value = delayValue
+                end
+            end
+        end
+        if tool:GetAttribute("ShootingCooldown") then
+            tool:SetAttribute("ShootingCooldown", delayValue)
+        end
+    end
+
+    local function gcScan()
+        if not getgc then return end
+        pcall(function()
+            local startTime = tick()
+            for _, obj in ipairs(getgc(true)) do
+                if tick() - startTime > 0.06 then break end
+                if type(obj) == "table" and not gcCache[obj] then
+                    for key in pairs(obj) do
+                        if COOLDOWN_SET[key] then gcCache[obj] = true; break end
+                    end
+                end
+            end
+        end)
+    end
+
+    local function applyDelayPatches(tool, delayValue)
+        patchPending = false
+        if not shared.primidal['Delay Changer']['Enabled'] then return end
+        pcall(patchConnections, tool, delayValue)
+        pcall(patchValueBases,  tool, delayValue)
+    end
+
+    local dcConn = RunService.Heartbeat:Connect(function()
+        if not isAlive() then return end
+        if not shared.primidal['Delay Changer']['Enabled'] then return end
+        local char = LocalPlayer.Character
+        if not char then return end
+        local tool = char:FindFirstChildOfClass("Tool")
+        if not tool then return end
+
+        local hasScript = tool:FindFirstChildOfClass("LocalScript")
+            or tool:FindFirstChildOfClass("Script")
+            or tool:FindFirstChildOfClass("ModuleScript")
+        if not hasScript then return end
+
+        local delayValue = getDelay(tool)
+        delayFrame = delayFrame + 1
+
+        local toolChanged = tool ~= lastDCTool
+        if toolChanged then
+            lastDCTool = tool
+            if not patchPending then
+                patchPending = true
+                task.defer(applyDelayPatches, tool, delayValue)
+            end
+        end
+
+        if not toolChanged and delayFrame % 12 == 0 then
+            task.defer(applyDelayPatches, tool, delayValue)
+        end
+
+        local now = tick()
+        if now - lastGcScan >= GC_INTERVAL then
+            lastGcScan = now
+            task.spawn(gcScan)
+        end
+
+        if delayFrame % 8 == 0 then
+            for tbl in pairs(gcCache) do
+                pcall(function()
+                    for key, v in pairs(tbl) do
+                        if COOLDOWN_SET[key] and type(v) == "number" and v > delayValue then
+                            tbl[key] = delayValue
+                        end
+                    end
+                end)
+            end
+        end
+    end)
+    onCleanup(function() pcall(function() dcConn:Disconnect() end) end)
+end
+
+if hookfunction then
+    local oldRandom
+    oldRandom = hookfunction(math.random, newcclosure(function(...)
+        local SpreadCfg = shared.primidal['Spread Changer']
+        if SpreadCfg['Enabled'] and not checkcaller() then
+            local args = {...}
+            local tool = LocalPlayer.Character and LocalPlayer.Character:FindFirstChildOfClass("Tool")
+            local multiplier = SpreadCfg['Amount'] or 0
+            if tool and SpreadCfg['Weapons'][tool.Name] then multiplier = SpreadCfg['Weapons'][tool.Name] end
+            if game.PlaceId == 103176029075121 then
+                local isSpread = (#args == 0) or (args[1] and args[2] and args[1] < 0 and args[2] > 0 and math.abs(args[1]) <= 0.5)
+                if isSpread then
+                    if multiplier == 0 then multiplier = 0.001 end
+                    return oldRandom(...) * multiplier
+                end
+            else
+                if #args == 0 then return oldRandom() * multiplier end
+                if #args == 1 then return oldRandom(args[1]) * multiplier end
+                if #args == 2 then
+                    local res    = oldRandom(args[1], args[2])
+                    local center = (args[1] + args[2]) / 2
+                    return center + (res - center) * multiplier
+                end
+            end
+        end
+        return oldRandom(...)
+    end))
+    onCleanup(function()
+        pcall(function() hookfunction(math.random, oldRandom) end)
+    end)
+else
+    pcall(function()
+        local m = math
+        setreadonly(m, false)
+        local oldRandom = m.random
+        m.random = newcclosure(function(...)
+            local SpreadCfg = shared.primidal['Spread Changer']
+            if SpreadCfg['Enabled'] and not checkcaller() then
+                local args = {...}
+                local tool = LocalPlayer.Character and LocalPlayer.Character:FindFirstChildOfClass("Tool")
+                local multiplier = SpreadCfg['Amount'] or 0
+                if tool and SpreadCfg['Weapons'][tool.Name] then multiplier = SpreadCfg['Weapons'][tool.Name] end
+                if game.PlaceId == 103176029075121 then
+                    local isSpread = (#args == 0) or (args[1] and args[2] and args[1] < 0 and args[2] > 0 and math.abs(args[1]) <= 0.5)
+                    if isSpread then
+                        if multiplier == 0 then multiplier = 0.001 end
+                        return oldRandom(...) * multiplier
+                    end
+                else
+                    if #args == 0 then return oldRandom() * multiplier end
+                    if #args == 1 then return oldRandom(args[1]) * multiplier end
+                    if #args == 2 then
+                        local res    = oldRandom(args[1], args[2])
+                        local center = (args[1] + args[2]) / 2
+                        return center + (res - center) * multiplier
+                    end
+                end
+            end
+            return oldRandom(...)
+        end)
+        onCleanup(function()
+            pcall(function()
+                setreadonly(m, false)
+                m.random = oldRandom
+                setreadonly(m, true)
+            end)
+        end)
+    end)
+end
+
+do
+    local TARGET_PLACE = 75947843575468
+    if game.PlaceId == TARGET_PLACE and hookfunction then
+        local oldRandom
+        oldRandom = hookfunction(math.random, function(...)
+            local args = {...}
+            if not checkcaller or not checkcaller() then
+                local SpreadCfg = shared.primidal['Spread Changer']
+                if SpreadCfg['Enabled'] then
+                    if (#args == 0)
+                        or (args[1] == -0.05 and args[2] == 0.05)
+                        or (args[1] == -0.1)
+                        or (args[1] == -0.05) then
+                        local tool = LocalPlayer.Character and LocalPlayer.Character:FindFirstChildOfClass("Tool")
+                        local mult = SpreadCfg['Amount'] or 0
+                        if tool and SpreadCfg['Weapons'][tool.Name] ~= nil then
+                            mult = SpreadCfg['Weapons'][tool.Name]
+                        end
+                        return oldRandom(...) * mult
+                    end
+                end
+            end
+            return oldRandom(...)
+        end)
+        onCleanup(function()
+            pcall(function() hookfunction(math.random, oldRandom) end)
+        end)
+    end
+end
+
+do
+    local function getMovKey(char)
+        local MOV = shared.primidal['Character']['Movement']
+        local tool = char:FindFirstChildOfClass('Tool')
+        local hum  = char:FindFirstChildOfClass('Humanoid')
+        local isReload = false
+        if tool then
+            local ammo = tool:FindFirstChild('Ammo')
+            if ammo and ammo.Value == 0 then isReload = true end
+            if not isReload then
+                local reloading = tool:FindFirstChild('Reloading')
+                if reloading and reloading.Value then isReload = true end
+            end
+        end
+        local isLowHealth = hum and hum.Health > 0 and hum.Health <= 25
+        if isLowHealth then return 'Low Health' end
+        if isReload    then return 'Reload' end
+        return 'Normal'
+    end
+
+    local wsConn = RunService.RenderStepped:Connect(function()
+        if not isAlive() then return end
+        local MOV = shared.primidal['Character']['Movement']
+        local WS  = MOV['Walk Speed']
+        if not WS['Enabled'] or not MOV_SpeedActive then return end
+        local char = LocalPlayer.Character
+        if not char then return end
+        local hum = char:FindFirstChildOfClass('Humanoid')
+        if not hum then return end
+        local key  = getMovKey(char)
+        local mult = WS[key] and WS[key]['Multiplier'] or 1
+        hum.WalkSpeed = mult * 100
+    end)
+    onCleanup(function() pcall(function() wsConn:Disconnect() end) end)
+
+    local jpConn = RunService.RenderStepped:Connect(function()
+        if not isAlive() then return end
+        local MOV = shared.primidal['Character']['Movement']
+        local JP  = MOV['Jump Power']
+        if not JP['Enabled'] or not MOV_JumpActive or JP['Spiderman Mode'] then return end
+        local char = LocalPlayer.Character
+        if not char then return end
+        local hum = char:FindFirstChildOfClass('Humanoid')
+        if not hum then return end
+        local key  = getMovKey(char)
+        local mult = JP[key] and JP[key]['Multiplier'] or 1
+        hum.JumpPower = mult * 100
+    end)
+    onCleanup(function() pcall(function() jpConn:Disconnect() end) end)
+
+    local function setupCharMovement(char)
+        if not char then return end
+        local hum = char:FindFirstChildOfClass('Humanoid')
+        if not hum then return end
+        local defaultJP = hum.JumpPower
+
+        hum:GetPropertyChangedSignal('JumpPower'):Connect(function()
+            local MOV = shared.primidal['Character']['Movement']
+            if not MOV['No Jump Cooldown'] then return end
+            if hum.JumpPower == 0 then
+                local JP = MOV['Jump Power']
+                if JP['Enabled'] and MOV_JumpActive and not JP['Spiderman Mode'] then
+                    local key  = getMovKey(char)
+                    local mult = JP[key] and JP[key]['Multiplier'] or 1
+                    hum.JumpPower = mult * 100
+                else
+                    hum.JumpPower = defaultJP
+                end
+            end
+        end)
+
+        hum.StateChanged:Connect(function(_, newState)
+            local MOV = shared.primidal['Character']['Movement']
+            if not MOV['Anti Fall'] then return end
+            if newState == Enum.HumanoidStateType.FallingDown
+                or newState == Enum.HumanoidStateType.Ragdoll then
+                hum:ChangeState(Enum.HumanoidStateType.GettingUp)
+            end
+        end)
+
+        local wallParams = RaycastParams.new()
+        wallParams.FilterType = Enum.RaycastFilterType.Exclude
+        wallParams.FilterDescendantsInstances = {char}
+
+        local function isNearWall(hrp)
+            local origin = hrp.Position
+            local cf     = hrp.CFrame
+            for _, dir in ipairs({ cf.LookVector, -cf.LookVector, cf.RightVector, -cf.RightVector }) do
+                if workspace:Raycast(origin, dir * 3, wallParams) then return true end
+            end
+            return false
+        end
+
+        local freefallStart = 0
+        hum.StateChanged:Connect(function(_, newState)
+            if newState == Enum.HumanoidStateType.Freefall then
+                freefallStart = tick()
+            elseif newState == Enum.HumanoidStateType.Landed
+                or newState == Enum.HumanoidStateType.Running then
+                freefallStart = 0
+            end
+        end)
+
+        UserInputService.JumpRequest:Connect(function()
+            local MOV = shared.primidal['Character']['Movement']
+            local JP  = MOV['Jump Power']
+            if not JP['Enabled'] or not MOV_JumpActive or not JP['Spiderman Mode'] then return end
+            local hrp = char:FindFirstChild('HumanoidRootPart')
+            if not hrp then return end
+            if hum:GetState() ~= Enum.HumanoidStateType.Freefall then return end
+            if freefallStart == 0 or (tick() - freefallStart) < 0.2 then return end
+            if not isNearWall(hrp) then return end
+            local key  = getMovKey(char)
+            local mult = JP[key] and JP[key]['Multiplier'] or 1
+            hum.JumpPower = mult * 100
+            hum:ChangeState(Enum.HumanoidStateType.Jumping)
+            local resetConn
+            resetConn = hum.StateChanged:Connect(function(_, ns)
+                if ns == Enum.HumanoidStateType.Freefall
+                    or ns == Enum.HumanoidStateType.Landed then
+                    resetConn:Disconnect()
+                    hum.JumpPower = defaultJP
+                end
+            end)
+        end)
+    end
+
+    if LocalPlayer.Character then setupCharMovement(LocalPlayer.Character) end
+    local charConn = LocalPlayer.CharacterAdded:Connect(setupCharMovement)
+    onCleanup(function() pcall(function() charConn:Disconnect() end) end)
+end
+
+do
+    local SC_C = shared.primidal['Character']['Utilities']['Skin Changer']
+    if SC_C and SC_C['Enabled'] then
+        local RS           = game:GetService("ReplicatedStorage")
+        local knifeData    = {}
+        local toolRegistry = {}
+
+        local knifeSkins = {
+            ["Dragon"]           = { soundid = "rbxassetid://14217789230", animationid = "rbxassetid://14217804400", pos = Vector3.new(-0.02,-0.32,-0.98), rot = Vector3.new(89.05,90.95,180) },
+            ["Void"]             = { soundid = "rbxassetid://14756591763", animationid = "rbxassetid://14774699952", pos = Vector3.new(-0.02,-0.22,-0.85), rot = Vector3.new(180,90.95,180) },
+            ["Purple Dagger"]    = { soundid = "rbxassetid://17822743153", animationid = "rbxassetid://17824999722", pos = Vector3.new(-0.13,-0.24,-1.80), rot = Vector3.new(89.05,96.63,180) },
+            ["Blue Dagger"]      = { soundid = "rbxassetid://17822737046", animationid = "rbxassetid://17824995184", pos = Vector3.new(-0.13,-0.24,-1.80), rot = Vector3.new(89.05,96.63,180) },
+            ["Green Dagger"]     = { soundid = "rbxassetid://17822741762", animationid = "rbxassetid://17825004320", pos = Vector3.new(-0.13,-0.24,-1.07), rot = Vector3.new(89.05,96.63,180) },
+            ["Red Dagger"]       = { soundid = "rbxassetid://17822952417", animationid = "rbxassetid://17825008844", pos = Vector3.new(-0.13,-0.24,-1.07), rot = Vector3.new(89.05,96.63,180) },
+            ["Emerald Butterfly"]= { soundid = "rbxassetid://14931902491", animationid = "rbxassetid://14918231706", pos = Vector3.new(-0.02,-0.30,-0.65), rot = Vector3.new(180,90.95,180) },
+            ["Portal"]           = { soundid = "rbxassetid://16058846352", animationid = "rbxassetid://16058633881", pos = Vector3.new(-0.13,-0.35,-0.57), rot = Vector3.new(89.05,96.63,180) },
+            ["Wild West"]        = { soundid = "rbxassetid://16058689026", animationid = "rbxassetid://16058148839", pos = Vector3.new(-0.02,-0.24,-1.15), rot = Vector3.new(-91.89,90.95,180) },
+            ["Iced Out"]         = { soundid = "rbxassetid://14924261405", animationid = "rbxassetid://18465353361", pos = Vector3.new(0.02,-0.08,0.99),   rot = Vector3.new(180,-90.95,-180) },
+            ["Reptile"]          = { soundid = "rbxassetid://18765103349", animationid = "rbxassetid://18788955930", pos = Vector3.new(-0.03,-0.06,-0.92), rot = Vector3.new(168.63,90,-180) },
+            ["Boy"]              = { soundid = "rbxassetid://18765078331", animationid = "rbxassetid://18789158908", pos = Vector3.new(-0.02,-0.09,-0.73), rot = Vector3.new(89.05,-88.11,180) },
+            ["Girl"]             = { soundid = "rbxassetid://18765078331", animationid = "rbxassetid://18789162944", pos = Vector3.new(-0.02,-0.16,-0.73), rot = Vector3.new(89.05,-88.11,180) },
+            ["Heaven"]           = { soundid = "rbxassetid://14489860007", animationid = "rbxassetid://14500266726", pos = Vector3.new(-0.02,-0.82,0.20),  rot = Vector3.new(64.42,3.79,0) },
+            ["Ribbon"]           = { soundid = "rbxassetid://130974579277249", animationid = "rbxassetid://124102609796063", pos = Vector3.new(0.02,-0.25,-0.05), rot = Vector3.new(90,0,180) },
+            ["Love Kukri"]       = { soundid = "", animationid = "", pos = Vector3.new(-0.14,0.14,-1.62), rot = Vector3.new(-90,180,-4.97), textureid = "rbxassetid://12124159284", particle = true },
+            ["Emerald"]          = { soundid = "", animationid = "", pos = Vector3.new(-0.03,-0.06,-0.92), rot = Vector3.new(168.63,90,108) },
+            ["GPO-Knife"]        = { soundid = "rbxassetid://4604390759", animationid = "rbxassetid://14014278925", pos = Vector3.new(0,-0.32,-1.07), rot = Vector3.new(90,-97.4,90) },
+            ["Golden Age Tanto"] = { soundid = "rbxassetid://5917819099", animationid = "rbxassetid://13473404819", pos = Vector3.new(0,-0.20,-1.2),  rot = Vector3.new(90,263.7,180) },
+        }
+
+        local function cleanKnife(tool)
+            local data = knifeData[tool]
+            if data then
+                if data.track then pcall(function() data.track:Stop(); data.track:Destroy() end) end
+                for _, w in ipairs(data.welds or {}) do pcall(function() w:Destroy() end) end
+                for _, s in ipairs(data.sounds or {}) do pcall(function() if s.Parent then s:Destroy() end end) end
+            end
+            local mesh = tool:FindFirstChild("Default")
+            if mesh then
+                for _, v in ipairs(mesh:GetChildren()) do
+                    if v.Name == "Handle.R" or v:IsA("Model") or (v:IsA("BasePart") and v.Name ~= "Default") then
+                        v:Destroy()
+                    end
+                end
+                mesh.Transparency = 0
+            end
+            knifeData[tool] = nil
+        end
+
+        local function applyKnife(char, tool, skinName)
+            local cfg = knifeSkins[skinName]
+            if not cfg then
+                local knivesFolder = RS:FindFirstChild("SkinModules") and RS.SkinModules:FindFirstChild("Knives")
+                local skinModel = knivesFolder and knivesFolder:FindFirstChild(skinName)
+                if not skinModel then return end
+                local px  = skinModel:GetAttribute("PosX") or 0
+                local py  = skinModel:GetAttribute("PosY") or -0.15
+                local pz  = skinModel:GetAttribute("PosZ") or -0.9
+                local rx  = skinModel:GetAttribute("RotX") or 89.05
+                local ry  = skinModel:GetAttribute("RotY") or 90.95
+                local rz  = skinModel:GetAttribute("RotZ") or 180
+                local sid = skinModel:GetAttribute("SoundId") or ""
+                local aid = skinModel:GetAttribute("AnimationId") or ""
+                local posVal = skinModel:FindFirstChild("Position")
+                local rotVal = skinModel:FindFirstChild("Rotation")
+                if posVal and posVal:IsA("Vector3Value") then px, py, pz = posVal.Value.X, posVal.Value.Y, posVal.Value.Z end
+                if rotVal and rotVal:IsA("Vector3Value") then rx, ry, rz = rotVal.Value.X, rotVal.Value.Y, rotVal.Value.Z end
+                cfg = { soundid = sid, animationid = aid, pos = Vector3.new(px, py, pz), rot = Vector3.new(rx, ry, rz) }
+            end
+            local hum   = char:FindFirstChild("Humanoid")
+            local rhand = char:FindFirstChild("RightHand")
+            if not hum or not rhand then return end
+            cleanKnife(tool)
+            knifeData[tool] = { track = nil, welds = {}, sounds = {} }
+            local data = knifeData[tool]
+            local mesh = tool:FindFirstChild("Default")
+            if not mesh then return end
+            mesh.Transparency = 1
+            local knivesFolder = RS:FindFirstChild("SkinModules") and RS.SkinModules:FindFirstChild("Knives")
+            if not knivesFolder then return end
+            local skinModel = knivesFolder:FindFirstChild(skinName)
+            if not skinModel then return end
+            local clone = skinModel:Clone()
+            clone.Name = skinName
+            local handr = Instance.new("Part")
+            handr.Name = "Handle.R"; handr.Transparency = 1; handr.CanCollide = false
+            handr.Anchored = false; handr.Size = Vector3.new(0.001,0.001,0.001); handr.Massless = true
+            handr.Parent = mesh
+            local m6d = Instance.new("Motor6D")
+            m6d.Name = "Handle.R"; m6d.Part0 = rhand; m6d.Part1 = handr; m6d.Parent = handr
+            local offset = CFrame.new(cfg.pos) * CFrame.Angles(math.rad(cfg.rot.X), math.rad(cfg.rot.Y), math.rad(cfg.rot.Z))
+            if clone:IsA("Model") then
+                if not clone.PrimaryPart then
+                    for _, c in ipairs(clone:GetChildren()) do if c:IsA("BasePart") then clone.PrimaryPart = c; break end end
+                end
+                if clone.PrimaryPart then
+                    for _, p in ipairs(clone:GetDescendants()) do
+                        if p:IsA("BasePart") then
+                            p.CanCollide = false; p.Massless = true; p.Anchored = false
+                            local w = Instance.new("Weld")
+                            w.Part0 = handr; w.Part1 = p; w.C0 = offset
+                            w.C1 = p.CFrame:ToObjectSpace(clone.PrimaryPart.CFrame); w.Parent = p
+                            table.insert(data.welds, w)
+                        end
+                    end
+                end
+                clone.Parent = mesh
+            elseif clone:IsA("BasePart") then
+                clone.CanCollide = false; clone.Massless = true; clone.Anchored = false
+                if clone:IsA("MeshPart") and cfg.textureid then clone.TextureID = cfg.textureid end
+                if cfg.particle then
+                    local pf = RS:FindFirstChild("SkinAssets") and RS.SkinAssets:FindFirstChild("GunHandleParticle")
+                    local ps = pf and pf:FindFirstChild(skinName)
+                    local pe = ps and ps:FindFirstChild("ParticleEmitter")
+                    if pe then pe:Clone().Parent = clone end
+                end
+                clone.Parent = mesh
+                local w = Instance.new("Weld")
+                w.Part0 = handr; w.Part1 = clone; w.C0 = offset; w.Parent = clone
+                table.insert(data.welds, w)
+            end
+            local animator = hum:FindFirstChildOfClass("Animator") or Instance.new("Animator", hum)
+            if cfg.animationid and cfg.animationid ~= "" then
+                local anim = Instance.new("Animation")
+                anim.AnimationId = cfg.animationid
+                local track = animator:LoadAnimation(anim)
+                track.Looped = false; track:Play()
+                data.track = track; anim:Destroy()
+                track.Ended:Once(function() if data.track == track then data.track = nil end; track:Destroy() end)
+            end
+            if cfg.soundid and cfg.soundid ~= "" then
+                local snd = Instance.new("Sound")
+                snd.SoundId = cfg.soundid; snd.Parent = workspace; snd:Play()
+                table.insert(data.sounds, snd)
+                snd.Ended:Connect(function() snd:Destroy() end)
+            end
+            tool:SetAttribute("CurrentKnifeSkin", skinName)
+        end
+
+        local function applyGun(tool, skinName)
+            local orig = tool:FindFirstChildOfClass("MeshPart")
+            if not orig then return end
+            local skinModules = RS:FindFirstChild("SkinModules")
+            if not skinModules then return end
+            local ok, req = pcall(require, skinModules)
+            if not ok or not req then return end
+            local info = req[tool.Name] and req[tool.Name][skinName]
+            if not info then return end
+            for _, v in ipairs(tool:GetChildren()) do
+                if v:IsA("MeshPart") and v ~= orig then v:Destroy() end
+            end
+            local skinPart = info.TextureID
+            if typeof(skinPart) == "Instance" then
+                local clone = skinPart:Clone()
+                clone.Parent = tool; clone.CFrame = orig.CFrame; clone.Name = "CurrentSkin"
+                local w = Instance.new("Weld")
+                w.Part0 = clone; w.Part1 = orig; w.C0 = info.CFrame:Inverse(); w.Parent = clone
+                orig.Transparency = 1
+            else
+                orig.TextureID = skinPart; orig.Transparency = 0
+            end
+            local handle = tool:FindFirstChild("Handle")
+            if handle then
+                local shoot = handle:FindFirstChild("ShootSound")
+                if shoot then
+                    local sounds = RS:FindFirstChild("SkinAssets")
+                        and RS.SkinAssets:FindFirstChild("GunShootSounds")
+                        and RS.SkinAssets.GunShootSounds:FindFirstChild(tool.Name)
+                    local obj = sounds and sounds:FindFirstChild(skinName)
+                    if obj then shoot.SoundId = obj.Value end
+                end
+                local pf = RS:FindFirstChild("SkinAssets") and RS.SkinAssets:FindFirstChild("GunHandleParticle")
+                local ps = pf and pf:FindFirstChild(skinName)
+                local pe = ps and ps:FindFirstChild("ParticleEmitter")
+                if pe then
+                    for _, ex in ipairs(handle:GetChildren()) do
+                        if ex:IsA("ParticleEmitter") then ex:Destroy() end
+                    end
+                    pe:Clone().Parent = handle
+                end
+                handle:SetAttribute("SkinName", skinName)
+            end
+        end
+
+        local function setupTool(tool)
+            if not tool:IsA("Tool") then return end
+            if toolRegistry[tool] then return end
+            toolRegistry[tool] = true
+            tool.Equipped:Connect(function()
+                local char = tool.Parent
+                if char ~= LocalPlayer.Character then return end
+                local skin = SC_C['Weapons'][tool.Name]
+                if not skin or skin == "" then return end
+                if tool.Name == "[Knife]" then applyKnife(char, tool, skin)
+                else applyGun(tool, skin) end
+            end)
+            tool.Unequipped:Connect(function()
+                if tool.Name == "[Knife]" then cleanKnife(tool) end
+            end)
+            if tool.Parent == LocalPlayer.Character then
+                local skin = SC_C['Weapons'][tool.Name]
+                if skin and skin ~= "" then
+                    if tool.Name == "[Knife]" then task.spawn(applyKnife, LocalPlayer.Character, tool, skin)
+                    else task.spawn(applyGun, tool, skin) end
+                end
+            end
+        end
+
+        local function watchChar(char)
+            if not char then return end
+            for _, v in ipairs(char:GetChildren()) do if v:IsA("Tool") then setupTool(v) end end
+            char.ChildAdded:Connect(function(v) if v:IsA("Tool") then setupTool(v) end end)
+        end
+
+        if LocalPlayer.Character then watchChar(LocalPlayer.Character) end
+        LocalPlayer.CharacterAdded:Connect(watchChar)
+        for _, v in ipairs(LocalPlayer.Backpack:GetChildren()) do if v:IsA("Tool") then setupTool(v) end end
+        LocalPlayer.Backpack.ChildAdded:Connect(function(v) if v:IsA("Tool") then setupTool(v) end end)
+    end
+end
+
+do
+    local koConn = nil
+
+    local function setupAntiStomp(char)
+        if koConn then pcall(function() koConn:Disconnect() end); koConn = nil end
+        if not char then return end
+        local bodyEffects = char:WaitForChild('BodyEffects', 5)
+        if not bodyEffects then return end
+        local ko = bodyEffects:WaitForChild('K.O', 5)
+        if not ko then return end
+        koConn = ko.Changed:Connect(function(knocked)
+            local UTL = shared.primidal['Character']['Utilities']['Anti Stomp']
+            if not UTL or not UTL['Enabled'] then return end
+            if not knocked then return end
+            local hrp = char:FindFirstChild('HumanoidRootPart')
+            if not hrp then return end
+            hrp.CFrame   = CFrame.new(0, -2147483647, 0)
+            hrp.Velocity = Vector3.new(65536, 65534, 65536)
+            local hum = char:FindFirstChildOfClass('Humanoid')
+            if hum then
+                for _ = 1, 10 do
+                    hum.Health = 0
+                    task.wait()
+                end
+            end
+        end)
+    end
+
+    if LocalPlayer.Character then task.spawn(setupAntiStomp, LocalPlayer.Character) end
+    local asConn = LocalPlayer.CharacterAdded:Connect(setupAntiStomp)
+    onCleanup(function()
+        pcall(function() if koConn then koConn:Disconnect() end end)
+        pcall(function() asConn:Disconnect() end)
+    end)
+end
+
+do
+    local WB = shared.primidal['Rage']['Wallbang']
+    if WB and WB['Enabled'] then
+        local Ignored = workspace:FindFirstChild("Ignored")
+        if Ignored then
+            for _, folderName in ipairs({"Vehicles", "MAP"}) do
+                local folder = workspace:FindFirstChild(folderName)
+                if folder then
+                    folder.Parent = Ignored
+                end
+            end
+        end
+    end
+end
+
+do
+    local IR           = shared.primidal['Rage']['Infinite Range']
+    local TARGET_PLACE = 75947843575468
+
+    if IR['Enabled'] and game.PlaceId == TARGET_PLACE then
+
+        local modifiedBullets = {}
+
+        local function modifyBulletForInfiniteRange(bullet)
+            if modifiedBullets[bullet] then return end
+            modifiedBullets[bullet] = true
+            if bullet:IsA("BasePart") then
+                local bv = bullet:FindFirstChild("BodyVelocity")
+                if bv then
+                    bv.Velocity  = bullet.CFrame.LookVector * 5000
+                    bv.MaxForce  = Vector3.new(math.huge, math.huge, math.huge)
+                else
+                    bv = Instance.new("BodyVelocity")
+                    bv.Velocity  = bullet.CFrame.LookVector * 5000
+                    bv.MaxForce  = Vector3.new(math.huge, math.huge, math.huge)
+                    bv.Parent    = bullet
+                end
+                local lastTPPos        = bullet.Position
+                local distanceTraveled = 0
+                local TP_DISTANCE      = 30
+                local bConn = RunService.Heartbeat:Connect(function()
+                    if not isAlive() then return end
+                    if not bullet or not bullet.Parent then return end
+                    if not IR['Enabled'] then return end
+                    local cur = bullet.Position
+                    distanceTraveled = distanceTraveled + (cur - lastTPPos).Magnitude
+                    lastTPPos = cur
+                    if distanceTraveled >= TP_DISTANCE then
+                        bullet.CFrame    = bullet.CFrame + (bullet.CFrame.LookVector * 0.5)
+                        distanceTraveled = 0
+                    end
+                end)
+                onCleanup(function() pcall(function() bConn:Disconnect() end) end)
+            end
+        end
+
+        local scanConn = RunService.Heartbeat:Connect(function()
+            if not isAlive() then return end
+            if not IR['Enabled'] then return end
+            for _, part in pairs(workspace:GetChildren()) do
+                if part:IsA("BasePart") and part.Name:lower():find("bullet") then
+                    modifyBulletForInfiniteRange(part)
+                end
+            end
+            local bulletsFolder = workspace:FindFirstChild("Bullets")
+            if bulletsFolder then
+                for _, bullet in pairs(bulletsFolder:GetChildren()) do
+                    modifyBulletForInfiniteRange(bullet)
+                end
+            end
+        end)
+        onCleanup(function() pcall(function() scanConn:Disconnect() end) end)
+
+        pcall(function()
+            local RS               = game:GetService("ReplicatedStorage")
+            local MainEvent        = RS:WaitForChild("MainEvent", 5)
+            local GunHandlerModule = RS:FindFirstChild("Modules")
+                                     and RS.Modules:FindFirstChild("GunHandler")
+
+            if MainEvent and hookmetamethod then
+                local oldNc
+                oldNc = hookmetamethod(game, "__namecall", newcclosure(function(self, ...)
+                    local method = getnamecallmethod()
+                    local args   = {...}
+                    if IR['Enabled'] and self == MainEvent and method == "FireServer" then
+                        local eventName = tostring(args[1])
+                        if eventName == "ShootGun" or eventName == "Shoot"
+                            or eventName == "DoubleBarrel" or eventName == "Double-Barrel"
+                            or eventName == "Shotgun" then
+                            local hitPos    = args[3]
+                            local muzzlePos = args[6]
+                            if typeof(hitPos) ~= "Vector3" and typeof(args[2]) == "Vector3" then
+                                hitPos = args[2]
+                            end
+                            if typeof(hitPos) == "Vector3" and typeof(muzzlePos) == "Vector3" then
+                                local distance = (hitPos - muzzlePos).Magnitude
+                                if distance > 15 then
+                                    local direction  = (hitPos - muzzlePos).Unit
+                                    local fakeHitPos = muzzlePos + (direction * IR['Bypass Pos'])
+                                    if typeof(args[3]) == "Vector3" then args[3] = fakeHitPos end
+                                    if typeof(args[5]) == "Vector3" then args[5] = fakeHitPos end
+                                    if typeof(args[2]) == "Vector3" and args[2] == hitPos then
+                                        args[2] = fakeHitPos
+                                    end
+                                end
+                            end
+                        end
+                    end
+                    return oldNc(self, unpack(args))
+                end))
+            end
+
+            if GunHandlerModule and hookfunction then
+                local GunHandler = require(GunHandlerModule)
+                if GunHandler.getAim then
+                    local oldGetAim
+                    oldGetAim = hookfunction(GunHandler.getAim, function(hit, dist)
+                        return oldGetAim(hit, IR['Enabled'] and IR['Range'] or dist)
+                    end)
+                end
+                if GunHandler.shoot then
+                    local oldShoot
+                    oldShoot = hookfunction(GunHandler.shoot, function(data)
+                        if IR['Enabled'] and typeof(data) == "table" then
+                            data.Range = IR['Range']
+                        end
+                        return oldShoot(data)
+                    end)
+                end
+            end
+        end)
+    end
+end
+
+do
+    local function activateTool()
+        local char = LocalPlayer.Character
+        if not char then return end
+        local tool = char:FindFirstChildOfClass('Tool')
+        if tool and tool:IsDescendantOf(char) and tool.Name ~= '[Knife]' then
+            tool:Activate()
+        end
+    end
+
+    local function triggerShot(cooldown)
+        local now     = DateTime.now().UnixTimestampMillis
+        local char    = LocalPlayer.Character
+        local gunCD   = 0.3
+        if char then
+            local tool = char:FindFirstChildOfClass('Tool')
+            if tool then
+                local cd = tool:FindFirstChild('ShootingCooldown')
+                if cd then gunCD = cd.Value end
+            end
+        end
+        local minCD = math.max(cooldown, gunCD * 0.75)
+        if (now - TB_LastShot) >= minCD * 1000 then
+            TB_LastShot = now
+            activateTool()
+        end
+    end
+
+    local tbConn = RunService.PreRender:Connect(function()
+        if not isAlive() then return end
+        local TB = shared.primidal['Triggerbot']
+        if not TB['Enabled'] or not TB_State then return end
+
+        local target
+        if TB['Selection'] == 'Automatic' then
+            target = SA_GetClosestPlayer()
+        else
+            target = TB_TargetLocked and TB_Target or nil
+        end
+        if not target then return end
+
+        local targetChar = target.Character
+        if not targetChar then return end
+        local char = LocalPlayer.Character
+        if not char then return end
+        local tool = char:FindFirstChildOfClass('Tool')
+        if not tool or not tool:FindFirstChild('Ammo') or tool.Name == '[Knife]' then return end
+        if not TB_CanShoot then return end
+        if SA_IsKnocked(targetChar) then return end
+        local hum = targetChar:FindFirstChildOfClass('Humanoid')
+        if not hum or hum.Health <= 0 then return end
+
+        local selfHRP   = char:FindFirstChild('HumanoidRootPart')
+        local targetHRP = targetChar:FindFirstChild('HumanoidRootPart')
+        if not selfHRP or not targetHRP then return end
+
+        if (selfHRP.Position - targetHRP.Position).Magnitude > (TB['Max Range'] or math.huge) then return end
+
+        local aimPos = targetHRP.Position
+        local predCfg = TB['Prediction']
+        if predCfg and predCfg[1] == true then
+            local vel = AB_GetDeltaVelocity(target)
+            local m   = predCfg[2] or 0.13
+            aimPos = aimPos + Vector3.new(vel.X * m, 0, vel.Z * m)
+        end
+
+        local sp, on = Camera:WorldToViewportPoint(aimPos)
+        if not on then return end
+
+        local shouldFire = false
+        local hitCheck   = TB['Hit Check'] or 'FOV'
+
+        if hitCheck == 'On Player' then
+            local mouseTarget = Mouse.Target
+            shouldFire = mouseTarget and mouseTarget:IsDescendantOf(targetChar)
+        else
+            local mp         = UserInputService:GetMouseLocation()
+            local delta      = Vector2.new(sp.X, sp.Y) - mp
+            local fovCfg     = TB['FOV']
+            local depth      = sp.Z
+            if depth <= 1 then return end
+            local vp         = Camera.ViewportSize
+            local scaleFactor = (targetHRP.Size.Y * vp.Y) / (depth * 2) * 80 / Camera.FieldOfView
+            local scaledW    = fovCfg['Size']['Width']  * scaleFactor
+            local scaledH    = fovCfg['Size']['Height'] * scaleFactor
+            shouldFire = not fovCfg['Enabled']
+                or (math.abs(delta.X) <= scaledW / 2 and math.abs(delta.Y) <= scaledH / 2)
+        end
+
+        if shouldFire then
+            local delayCfg = TB['Delay']
+            local cooldown = 0
+            if delayCfg and delayCfg['Enabled'] then
+                local mn = delayCfg['Value'][1] or 0
+                local mx = delayCfg['Value'][2] or 0
+                cooldown = mn + math.random() * (mx - mn)
+            end
+            triggerShot(cooldown)
+        end
+    end)
+    onCleanup(function() pcall(function() tbConn:Disconnect() end) end)
+end
